@@ -296,10 +296,12 @@ fn fitq2_fused_gate_s1() -> bool {
 }
 
 /// GPU SM 수에 따른 FITQ2 split-K 기본 목표 CTA 수.
-/// RTX 3090/3090 Ti/4090 등 82 SM 이상(또는 미확인 0)은 기존 검증치 136을 유지하고,
-/// 3060/3070/3080/5070 Ti 등 저-SM GPU는 1-웨이브(~82% × 2 CTA/SM)에 맞춰 비례 축소한다.
+/// 1-웨이브(~82% × 2 CTA/SM)에 맞춰 SM 수에 비례한다.
+/// RTX 4090(128 SM)은 136이 아닌 ~210을 받아 디코드 GEMV가 SM을 충분히 채우고,
+/// RTX 3090(82 SM)은 기존 검증치와 사실상 동일한 134를 유지한다.
+/// 미확인(0)은 기존 검증치 136으로 폴백한다.
 pub fn default_fitq2_splitk_target_ctas(sm_count: u32) -> u32 {
-    if sm_count == 0 || sm_count >= 82 {
+    if sm_count == 0 {
         136
     } else {
         ((sm_count * 2) * 82 / 100).max(32)
@@ -12242,11 +12244,11 @@ mod fitq2_a8_scratch_tests {
     #[test]
     fn default_splitk_target_ctas_scales_by_sm_count_and_preserves_3090() {
         use super::default_fitq2_splitk_target_ctas;
-        // 미확인(0) 및 RTX 3090(82) / 3090 Ti(84) / 4090(128)은 기존 검증치 136 유지
+        // 미확인(0)은 기존 검증치 136 유지, 그 외는 SM 수에 비례(1-웨이브 ~82% × 2 CTA/SM)
         assert_eq!(default_fitq2_splitk_target_ctas(0), 136);
-        assert_eq!(default_fitq2_splitk_target_ctas(82), 136);
-        assert_eq!(default_fitq2_splitk_target_ctas(84), 136);
-        assert_eq!(default_fitq2_splitk_target_ctas(128), 136);
+        assert_eq!(default_fitq2_splitk_target_ctas(82), 134);
+        assert_eq!(default_fitq2_splitk_target_ctas(84), 137);
+        assert_eq!(default_fitq2_splitk_target_ctas(128), 209);
         // 5070 Ti(70), 3080(68), 3070(46), 3060(28), 초저-SM 하한(32)
         assert_eq!(default_fitq2_splitk_target_ctas(70), 114);
         assert_eq!(default_fitq2_splitk_target_ctas(68), 111);
@@ -12258,8 +12260,8 @@ mod fitq2_a8_scratch_tests {
     #[test]
     fn splitk_env_override_always_wins_over_sm_count() {
         use super::resolve_fitq2_splitk_ctas;
-        // 2장 PP: GPU0(82 SM)=136, GPU1(28 SM)=45, 명시 env는 SM 무관 최우선
-        assert_eq!(resolve_fitq2_splitk_ctas(None, 82), 136);
+        // 2장 PP: GPU0(82 SM)=134, GPU1(28 SM)=45, 명시 env는 SM 무관 최우선
+        assert_eq!(resolve_fitq2_splitk_ctas(None, 82), 134);
         assert_eq!(resolve_fitq2_splitk_ctas(None, 28), 45);
         assert_eq!(resolve_fitq2_splitk_ctas(Some(164), 82), 164);
         assert_eq!(resolve_fitq2_splitk_ctas(Some(164), 28), 164);

@@ -1261,7 +1261,8 @@ impl ImageEmbedCache {
 }
 
 fn dirs_next() -> Option<std::path::PathBuf> {
-    std::env::var("USERPROFILE").ok().map(|p| std::path::PathBuf::from(p).join(".ds-sm86"))
+    // Basalt-Ada식: TEMP 아래 프로세스별 랜덤 폴더, OS 정리에 맡김
+    Some(std::env::temp_dir().join(format!("ds-sm86-vision-{}", std::process::id())))
 }
 
 /// Basalt-Ada식 2단계 키: 원본 바이트 해시 → 정규화 해시.

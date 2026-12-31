@@ -1131,6 +1131,54 @@ pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// 이미지 임베딩 캐시: 이미지 바이트 SHA-256 → 비전 인코더 출력(`[n_out, 6656]` FP32).
+///
+/// 같은 이미지는 매 턴 재인코딩하지 않는다(요청당 ~2.85s 절감). 인코딩은
+/// `(rgb, h, w, 고정 가중치)`의 결정론적 순수 함수라 캐시와 재인코딩이 비트 동일하다.
+/// KV 오염과 무관: 프리필은 매 요청 새로 돌고, 캐시된 임베딩을 같은 위치에 주입한다.
+/// LRU로 상한을 유지한다(이미지 1장 ≈ 23 MiB 호스트 RAM, 기본 상한 8장 ≈ 184 MiB).
+#[derive(Debug, Default)]
+struct ImageEmbedCache {
+    entries: std::collections::HashMap<[u8; 32], Vec<f32>>,
+    order: std::collections::VecDeque<[u8; 32]>,
+    max_entries: usize,
+}
+
+impl ImageEmbedCache {
+    fn new(max_entries: usize) -> Self {
+        Self { entries: Default::default(), order: Default::default(), max_entries }
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Vec<f32>> {
+        let v = self.entries.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(*key);
+        Some(v)
+    }
+
+    fn put(&mut self, key: [u8; 32], embeds: Vec<f32>) {
+        if self.entries.insert(key, embeds).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+}
+
+fn image_embed_key(img: &ds_core::tokenizer::ChatImage) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(img.width.to_le_bytes());
+    h.update(img.height.to_le_bytes());
+    h.update(&img.rgb);
+    h.finalize().into()
+}
+
 /// 직전 정상 완료 요청이 남긴 1-슬롯 Prefix 캐시 상태.
 ///
 /// `tokens`는 KV/DFlash2에 정확히 커밋된 토큰열(`prompt + 확정 생성 토큰`)이고
@@ -1227,6 +1275,8 @@ pub struct InferenceEngine {
     spec_debug_verify_ms: f64,
     /// 직전 정상 완료 요청의 1-슬롯 Prefix 캐시 상태.
     prefix_cache: PrefixCacheSlot,
+    /// 이미지 임베딩 LRU 캐시(`DS_IMAGE_EMBED_CACHE`, 기본 8장).
+    image_embed_cache: ImageEmbedCache,
     /// `DS_PREFIX_CACHE` 해석값(기본 ON, `0`이면 비활성).
     prefix_cache_enabled: bool,
     /// 멀티-세션 512K 전환 TTFT 최소화용 Host RAM LRU KV 캐시(`DS_RAM_KV_CACHE_MIB`).
@@ -1346,6 +1396,13 @@ impl InferenceEngine {
             spec_debug_draft_ms: 0.0,
             spec_debug_verify_ms: 0.0,
             prefix_cache: PrefixCacheSlot::default(),
+            image_embed_cache: ImageEmbedCache::new(
+                std::env::var("DS_IMAGE_EMBED_CACHE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(8),
+            ),
             prefix_cache_enabled: prefix_cache_enabled(),
             ram_kv: RamKvCache::from_env(),
             block_kv: BlockKvStore::from_env(),
@@ -1962,6 +2019,11 @@ impl InferenceEngine {
                     "이미지가 스크래치 한도를 초과({n_patches} 패치): DS_VISION_MAX_TOKENS를 낮추세요"
                 )));
             }
+            let key = image_embed_key(img);
+            if let Some(cached) = self.image_embed_cache.get(&key) {
+                out.push(cached);
+                continue;
+            }
             let input = ds_cuda::vision::preprocess_rgb_patches(
                 &img.rgb,
                 h,
@@ -1977,6 +2039,7 @@ impl InferenceEngine {
             if o.projected_norm.len() != input.n_out * ds_cuda::vision::VISION_OUT_DIM {
                 return Err(EngineError::Gpu("비전 출력 크기 불일치".into()));
             }
+            self.image_embed_cache.put(key, o.projected_norm.clone());
             out.push(o.projected_norm);
         }
         Ok(out)

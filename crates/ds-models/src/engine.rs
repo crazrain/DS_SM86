@@ -1169,31 +1169,42 @@ impl ImageEmbedCache {
     }
 
     fn get(&mut self, key: &[u8; 32]) -> Option<Vec<f32>> {
-        let entry = self.entries.get(key).cloned()?;
-        // 디스크 검증: 메모리에 없으면 디스크에서 읽고 다이제스트 확인
-        if entry.embeds.is_empty() {
-            let disk_path = entry.disk_path.clone()?;
-            let bytes = std::fs::read(&disk_path).ok()?;
-            let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
-            if digest != entry.digest {
-                let _ = std::fs::remove_file(&disk_path);
-                self.entries.remove(key);
-                self.order.retain(|k| k != key);
-                return None;
+        // 메모리 히트
+        if let Some(entry) = self.entries.get(key) {
+            if !entry.embeds.is_empty() {
+                let embeds = entry.embeds.clone();
+                self.touch(key);
+                return Some(embeds);
             }
-            let embeds: Vec<f32> = bytes.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            if let Some(e) = self.entries.get_mut(key) {
-                e.embeds = embeds.clone();
-                e.bytes = embeds.len() * 4;
-                self.current_bytes += e.bytes;
-            }
-            self.touch(key);
-            return Some(embeds);
         }
+        // 메모리 미스 → 디스크 오버플로에서 로드 (파일 헤더의 다이제스트로 검증)
+        let disk_path = self.disk_dir.as_ref()?.join(format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.sve",
+            key[0],key[1],key[2],key[3],key[4],key[5],key[6],key[7],
+            key[8],key[9],key[10],key[11],key[12],key[13],key[14],key[15]));
+        let bytes = std::fs::read(&disk_path).ok()?;
+        if bytes.len() < 32 { return None; }
+        let stored_digest: [u8; 32] = bytes[..32].try_into().ok()?;
+        let payload = &bytes[32..];
+        let embeds: Vec<f32> = payload.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(payload).into();
+        if digest != stored_digest {
+            let _ = std::fs::remove_file(&disk_path);
+            return None;
+        }
+        let entry_bytes = embeds.len() * 4;
+        self.entries.insert(*key, CacheEntry {
+            embeds: embeds.clone(),
+            disk_path: Some(disk_path),
+            digest,
+            bytes: entry_bytes,
+        });
+        self.current_bytes += entry_bytes;
         self.touch(key);
-        Some(entry.embeds)
+        self.evict();
+        Some(embeds)
     }
 
     fn put(&mut self, key: [u8; 32], embeds: Vec<f32>) {
@@ -1205,8 +1216,11 @@ impl ImageEmbedCache {
             let path = dir.join(format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.sve",
                 key[0],key[1],key[2],key[3],key[4],key[5],key[6],key[7],
                 key[8],key[9],key[10],key[11],key[12],key[13],key[14],key[15]));
-            let raw: Vec<u8> = embeds.iter().flat_map(|f| f.to_le_bytes()).collect();
-            std::fs::write(&path, &raw).ok()?;
+            let payload: Vec<u8> = embeds.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let mut file: Vec<u8> = Vec::with_capacity(32 + payload.len());
+            file.extend_from_slice(&digest);
+            file.extend_from_slice(&payload);
+            std::fs::write(&path, &file).ok()?;
             Some(path)
         });
         if let Some(old) = self.entries.insert(key, CacheEntry {
@@ -1217,7 +1231,8 @@ impl ImageEmbedCache {
         }) {
             self.current_bytes -= old.bytes;
         }
-        self.order.push_back(key);
+        self.current_bytes += bytes;
+        self.touch(&key);
         self.evict();
     }
 
@@ -1249,9 +1264,7 @@ impl ImageEmbedCache {
                 Some(k) => {
                     if let Some(e) = self.entries.remove(&k) {
                         self.current_bytes -= e.bytes;
-                        if let Some(ref p) = e.disk_path {
-                            let _ = std::fs::remove_file(p);
-                        }
+                        // 디스크 파일은 오버플로 저장으로 유지
                     }
                 }
                 None => break, // 모두 핀됨

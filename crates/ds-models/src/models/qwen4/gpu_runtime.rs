@@ -3059,7 +3059,8 @@ mod fitq2_tests {
             let image = ds_core::ChatImage {
                 width: 512,
                 height: 512,
-                rgb,
+                rgb: rgb.clone(),
+                raw: vec![],
             };
             let (_, _, n) = rt.begin_request_with_images(&ids, &[image], &cfg, Default::default(), &mut sampler)?;
             assert_eq!(n, ids.len() + 255);

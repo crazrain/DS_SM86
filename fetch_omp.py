@@ -1,0 +1,10 @@
+import urllib.request, re
+req = urllib.request.Request('https://omp.sh/docs/compaction', headers={'User-Agent':'Mozilla/5.0'})
+html = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='replace')
+text = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.S)
+text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.S)
+text = re.sub(r'<[^>]+>', '\n', text)
+text = re.sub(r'\n{3,}', '\n\n', text)
+text = re.sub(r'[ \t]+', ' ', text)
+open('/tmp/omp_compaction.txt','w',encoding='utf-8').write(text)
+print(len(text))

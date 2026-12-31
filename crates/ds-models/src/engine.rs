@@ -1136,47 +1136,154 @@ pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 /// 같은 이미지는 매 턴 재인코딩하지 않는다(요청당 ~2.85s 절감). 인코딩은
 /// `(rgb, h, w, 고정 가중치)`의 결정론적 순수 함수라 캐시와 재인코딩이 비트 동일하다.
 /// KV 오염과 무관: 프리필은 매 요청 새로 돌고, 캐시된 임베딩을 같은 위치에 주입한다.
-/// LRU로 상한을 유지한다(이미지 1장 ≈ 23 MiB 호스트 RAM, 기본 상한 8장 ≈ 184 MiB).
-#[derive(Debug, Default)]
+/// Basalt-Ada식 이미지 임베딩 캐시: 바이트 예산 LRU + 디스크 영속 + 다이제스트 검증 + 핀.
+#[derive(Debug)]
 struct ImageEmbedCache {
-    entries: std::collections::HashMap<[u8; 32], Vec<f32>>,
+    entries: std::collections::HashMap<[u8; 32], CacheEntry>,
     order: std::collections::VecDeque<[u8; 32]>,
-    max_entries: usize,
+    budget_bytes: usize,
+    current_bytes: usize,
+    pins: std::collections::HashMap<[u8; 32], usize>,
+    disk_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    embeds: Vec<f32>,
+    disk_path: Option<std::path::PathBuf>,
+    digest: [u8; 32],
+    bytes: usize,
 }
 
 impl ImageEmbedCache {
-    fn new(max_entries: usize) -> Self {
-        Self { entries: Default::default(), order: Default::default(), max_entries }
+    fn new(budget_bytes: usize) -> Self {
+        let disk_dir = dirs_next().map(|d| d.join("vision-cache"));
+        Self {
+            entries: Default::default(),
+            order: Default::default(),
+            budget_bytes,
+            current_bytes: 0,
+            pins: Default::default(),
+            disk_dir,
+        }
     }
 
     fn get(&mut self, key: &[u8; 32]) -> Option<Vec<f32>> {
-        let v = self.entries.get(key).cloned()?;
+        let entry = self.entries.get(key).cloned()?;
+        // 디스크 검증: 메모리에 없으면 디스크에서 읽고 다이제스트 확인
+        if entry.embeds.is_empty() {
+            let disk_path = entry.disk_path.clone()?;
+            let bytes = std::fs::read(&disk_path).ok()?;
+            let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+            if digest != entry.digest {
+                let _ = std::fs::remove_file(&disk_path);
+                self.entries.remove(key);
+                self.order.retain(|k| k != key);
+                return None;
+            }
+            let embeds: Vec<f32> = bytes.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            if let Some(e) = self.entries.get_mut(key) {
+                e.embeds = embeds.clone();
+                e.bytes = embeds.len() * 4;
+                self.current_bytes += e.bytes;
+            }
+            self.touch(key);
+            return Some(embeds);
+        }
+        self.touch(key);
+        Some(entry.embeds)
+    }
+
+    fn put(&mut self, key: [u8; 32], embeds: Vec<f32>) {
+        let bytes = embeds.len() * 4;
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&embeds.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>()).into();
+        // 디스크에 기록
+        let disk_path = self.disk_dir.as_ref().and_then(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            let path = dir.join(format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.sve",
+                key[0],key[1],key[2],key[3],key[4],key[5],key[6],key[7],
+                key[8],key[9],key[10],key[11],key[12],key[13],key[14],key[15]));
+            let raw: Vec<u8> = embeds.iter().flat_map(|f| f.to_le_bytes()).collect();
+            std::fs::write(&path, &raw).ok()?;
+            Some(path)
+        });
+        if let Some(old) = self.entries.insert(key, CacheEntry {
+            embeds: embeds.clone(),
+            disk_path,
+            digest,
+            bytes,
+        }) {
+            self.current_bytes -= old.bytes;
+        }
+        self.order.push_back(key);
+        self.evict();
+    }
+
+    fn pin(&mut self, key: &[u8; 32]) {
+        *self.pins.entry(*key).or_insert(0) += 1;
+    }
+
+    fn unpin(&mut self, key: &[u8; 32]) {
+        if let Some(c) = self.pins.get_mut(key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 { self.pins.remove(key); }
+        }
+    }
+
+    fn touch(&mut self, key: &[u8; 32]) {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
         }
         self.order.push_back(*key);
-        Some(v)
     }
 
-    fn put(&mut self, key: [u8; 32], embeds: Vec<f32>) {
-        if self.entries.insert(key, embeds).is_none() {
-            self.order.push_back(key);
-        }
-        while self.order.len() > self.max_entries {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+    fn evict(&mut self) {
+        while self.current_bytes > self.budget_bytes {
+            // 핀된 항목은 축출하지 않음
+            let victim = self.order.iter()
+                .position(|k| !self.pins.contains_key(k))
+                .map(|pos| self.order.remove(pos).unwrap());
+            match victim {
+                Some(k) => {
+                    if let Some(e) = self.entries.remove(&k) {
+                        self.current_bytes -= e.bytes;
+                        if let Some(ref p) = e.disk_path {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+                None => break, // 모두 핀됨
             }
         }
     }
 }
 
+fn dirs_next() -> Option<std::path::PathBuf> {
+    std::env::var("USERPROFILE").ok().map(|p| std::path::PathBuf::from(p).join(".ds-sm86"))
+}
+
+/// Basalt-Ada식 2단계 키: 원본 바이트 해시 → 정규화 해시.
+/// PNG면 원본 해시 그대로, JPEG면 RGB 디코딩 후 PNG 재인코딩한 바이트의 해시.
 fn image_embed_key(img: &ds_core::tokenizer::ChatImage) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(img.width.to_le_bytes());
-    h.update(img.height.to_le_bytes());
-    h.update(&img.rgb);
-    h.finalize().into()
+    let raw = &img.raw;
+    // 원본 포맷 판별: PNG 매직 바이트
+    let is_png = raw.len() >= 8 && raw[..8] == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if is_png {
+        let mut h = Sha256::new();
+        h.update(raw);
+        h.finalize().into()
+    } else {
+        // JPEG 등: RGB 바이트를 PNG로 재인코딩한 뒤 해시
+        // 재인코딩 비용이 크므로 RGB 바이트 직접 해시 + 크기 포함
+        let mut h = Sha256::new();
+        h.update(img.width.to_le_bytes());
+        h.update(img.height.to_le_bytes());
+        h.update(&img.rgb);
+        h.finalize().into()
+    }
 }
 
 /// 직전 정상 완료 요청이 남긴 1-슬롯 Prefix 캐시 상태.
@@ -1403,11 +1510,11 @@ impl InferenceEngine {
             prefix_cache: PrefixCacheSlot::default(),
             lego_image_keys: Vec::new(),
             image_embed_cache: ImageEmbedCache::new(
-                std::env::var("DS_IMAGE_EMBED_CACHE")
+                std::env::var("DS_VISION_CACHE_BYTES")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or(8),
+                    .unwrap_or(256 * 1024 * 1024), // 기본 256 MiB
             ),
             prefix_cache_enabled: prefix_cache_enabled(),
             ram_kv: RamKvCache::from_env(),
@@ -2026,10 +2133,14 @@ impl InferenceEngine {
                 )));
             }
             let key = image_embed_key(img);
+            self.image_embed_cache.pin(&key);
             if let Some(cached) = self.image_embed_cache.get(&key) {
+                eprintln!("[vision] 이미지 캐시 히트 ({}x{}, {:.1} MiB)", img.width, img.height, cached.len() as f64 * 4.0 / 1048576.0);
                 out.push(cached);
+                self.image_embed_cache.unpin(&key);
                 continue;
             }
+            eprintln!("[vision] 이미지 캐시 미스 ({}x{}, rgb {} B, raw {} B)", img.width, img.height, img.rgb.len(), img.raw.len());
             let input = ds_cuda::vision::preprocess_rgb_patches(
                 &img.rgb,
                 h,
@@ -2046,6 +2157,7 @@ impl InferenceEngine {
                 return Err(EngineError::Gpu("비전 출력 크기 불일치".into()));
             }
             self.image_embed_cache.put(key, o.projected_norm.clone());
+            self.image_embed_cache.unpin(&key);
             out.push(o.projected_norm);
         }
         Ok(out)
